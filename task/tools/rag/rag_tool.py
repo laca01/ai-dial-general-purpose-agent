@@ -39,31 +39,52 @@ class RagTool(BaseTool):
         #   - chunk_overlap=50
         #   - length_function=len
         #   - separators=["\n\n", "\n", ". ", " ", ""]
-        raise NotImplementedError()
+        self.endpoint = endpoint
+        self.deployment_name = deployment_name
+        self.document_cache = document_cache
+        self.model = SentenceTransformer('all-MiniLM-L6-v2')
+        self.text_splitter = RecursiveCharacterTextSplitter(
+            chunk_size=500,
+            chunk_overlap=50,
+            length_function=len,
+            separators=["\n\n", "\n", ". ", " ", ""]
+        )
 
     @property
     def show_in_stage(self) -> bool:
         # TODO: set as False since we will have custom variant of representation in Stage
-        raise NotImplementedError()
+        return False
 
     @property
     def name(self) -> str:
         # TODO: provide self-descriptive name
-        raise NotImplementedError()
+        return "rag_tool"
 
     @property
     def description(self) -> str:
         # TODO: provide tool description that will help LLM to understand when to use this tools and cover 'tricky'
         #  moments (not more 1024 chars)
-        raise NotImplementedError()
+        return ("# RAG Tool\nPerforms semantic search on documents to find and answer questions based on relevant content. Supported formats: PDF, TXT, CSV, HTML. To use this tool, provide a search query and a file URL. The tool will extract text from the file, split it into chunks, and create embeddings for semantic search. It will then retrieve the most relevant chunks based on the query and use them to generate a response. This tool is ideal for answering questions about specific documents or extracting information from large texts.")
 
     @property
     def parameters(self) -> dict[str, Any]:
         # TODO: provide tool parameters JSON Schema:
         #  - request is string, description: "The search query or question to search for in the document", required
         #  - file_url is string, required
-        raise NotImplementedError()
-
+        return {
+            "type": "object",
+            "properties": {
+                "request": {
+                    "type": "string",
+                    "description": "The search query or question to search for in the document."
+                },
+                "file_url": {
+                    "type": "string",
+                    "description": "URL of the file to search in. Supported formats: PDF, TXT, CSV, HTML."
+                }
+            },
+            "required": ["request", "file_url"]
+        }
 
     async def _execute(self, tool_call_params: ToolCallParams) -> str | Message:
         #TODO:
@@ -98,8 +119,78 @@ class RagTool(BaseTool):
         #   - stream response to stage (user in real time will be able to see what the LLM responding while Generation step)
         #   - collect all content (we need to return it as tool execution result)
         # 19. return collected content
-        raise NotImplementedError()
+
+        arguments = json.loads(tool_call_params.tool_call.function.arguments)
+        request = arguments["request"]
+        file_url = arguments["file_url"]
+
+        stage = tool_call_params.stage
+        stage.append_content("## Request arguments: \n")
+        stage.append_content(f"**Request**: {request}\n\r")
+        stage.append_content(f"**Document URL**: {file_url}\n")
+
+        cache_document_key = f"{tool_call_params.conversation_id}:{file_url}"
+        cached_data = self.document_cache.get(cache_document_key)
+        if cached_data is not None:
+            index, chunks = cached_data
+        else:
+            text_content = DialFileContentExtractor(
+                endpoint=self.endpoint,
+                api_key=tool_call_params.api_key
+            ).extract_text(file_url)
+
+            if not text_content:
+                stage.append_content("## Response: \n")
+                content = "Error: File content not found."
+                stage.append_content(f"{content}\n")
+                return content
+
+            chunks = self.text_splitter.split_text(text_content)
+            embeddings = self.model.encode(chunks)
+            index = faiss.IndexFlatL2(384)
+            index.add(np.array(embeddings).astype('float32'))
+            self.document_cache.set(cache_document_key, index, chunks)
+
+        query_embedding = self.model.encode([request]).astype('float32')
+        k = min(3, len(chunks))
+        distances, indices = index.search(query_embedding, k=k)
+
+        retrieved_chunks = [chunks[idx] for idx in indices[0]]
+        augmented_prompt = self.__augmentation(request, retrieved_chunks)
+        stage.append_content(f"## RAG Request: \n")
+        stage.append_content(f"```text\n\r{augmented_prompt}\n\r```\n\r")
+        stage.append_content("## Response: \n")
+
+        dial_client = AsyncDial(
+            base_url=self.endpoint,
+            api_key=tool_call_params.api_key,
+        )
+        chunks_stream = await dial_client.chat.completions.create(
+            messages=[
+                {
+                    "role": Role.SYSTEM,
+                    "content": _SYSTEM_PROMPT
+                },
+                {
+                    "role": Role.USER,
+                    "content": augmented_prompt
+                }
+            ],
+            deployment_name=self.deployment_name,
+            stream=True,
+        )
+
+        content = ''
+        async for chunk in chunks_stream:
+            if chunk.choices and len(chunk.choices) > 0:
+                delta = chunk.choices[0].delta
+                if delta and delta.content:
+                    tool_call_params.stage.append_content(delta.content)
+                    content += delta.content
+
+        return content
 
     def __augmentation(self, request: str, chunks: list[str]) -> str:
         #TODO: make prompt augmentation
-        raise NotImplementedError()
+        joined_chunks = "\n\n".join(chunks)
+        return f"CONTEXT:\n{joined_chunks}\n---\nREQUEST: {request}"
